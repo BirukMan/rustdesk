@@ -2,6 +2,29 @@ name: Build Windows x64 (hide_cm)
 
 on:
   workflow_dispatch:
+    inputs:
+      custom_rendezvous_server:
+        description: 'Self-hosted rendezvous server baked into the build, e.g. hbbs.example.com:21116 (blank = repo variable / public server)'
+        required: false
+        type: string
+      custom_api_server:
+        description: 'Self-hosted API server baked into the build, e.g. http://hbbs.example.com:21114'
+        required: false
+        type: string
+      custom_key:
+        description: 'Self-hosted server public key (contents of id_ed25519.pub)'
+        required: false
+        type: string
+      bake_direct_server:
+        description: 'Bake in direct IP access (host listens on :21118, no rendezvous server/login needed)'
+        required: false
+        type: boolean
+        default: false
+      bake_unattended_host:
+        description: 'One-file unattended host: bake hidden window/tray + password approval + direct IP (only set the permanent password after installing)'
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - '*-hide-cm'
@@ -199,6 +222,16 @@ jobs:
           name: x86_64-pc-windows-msvc
 
       - name: Build rustdesk
+        # Baked-in self-hosted server (see apply_baked_custom_server in
+        # src/common.rs). Inputs win over repo Variables
+        # (Settings > Secrets and variables > Actions > Variables); all
+        # blank keeps the upstream public-server defaults.
+        env:
+          RUSTDESK_CUSTOM_RENDEZVOUS_SERVER: ${{ inputs.custom_rendezvous_server || vars.CUSTOM_RENDEZVOUS_SERVER }}
+          RUSTDESK_CUSTOM_API_SERVER: ${{ inputs.custom_api_server || vars.CUSTOM_API_SERVER }}
+          RUSTDESK_CUSTOM_KEY: ${{ inputs.custom_key || vars.CUSTOM_KEY }}
+          RUSTDESK_BAKE_DIRECT_SERVER: ${{ inputs.bake_direct_server && 'Y' || vars.BAKE_DIRECT_SERVER }}
+          RUSTDESK_BAKE_UNATTENDED_HOST: ${{ inputs.bake_unattended_host && 'Y' || vars.BAKE_UNATTENDED_HOST }}
         run: |
           python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
           mv ./flutter/build/windows/x64/runner/Release ./rustdesk

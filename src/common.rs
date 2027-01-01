@@ -2537,6 +2537,103 @@ pub fn load_custom_client() {
     }
 }
 
+/// Apply a self-hosted server baked into the binary at build time.
+///
+/// The public rendezvous server (`rs-ny.rustdesk.com`, the built-in default)
+/// now refuses connections from clients that are not logged in, which breaks
+/// unattended/headless devices that can never complete that login. Builds of
+/// this fork can instead point at an operator's own `hbbs`/`hbbr` server
+/// (which never asks for a RustDesk login) by setting these environment
+/// variables when compiling:
+///
+/// - `RUSTDESK_CUSTOM_RENDEZVOUS_SERVER` — e.g. `hbbs.example.com:21116`
+/// - `RUSTDESK_CUSTOM_API_SERVER` — e.g. `http://hbbs.example.com:21114`
+/// - `RUSTDESK_CUSTOM_KEY` — the server's public key (`id_ed25519.pub`)
+/// - `RUSTDESK_BAKE_DIRECT_SERVER` — `Y` (or `true`) to also bake in
+///   `direct-server = 'Y'`, so the host service always listens on the
+///   direct-access port (default 21118) and stays reachable by IP with no
+///   rendezvous server and no account login at all. Nothing extra runs on
+///   the host; this is the same opt-in checkbox as Settings → Security →
+///   Enable direct IP access, applied at build time instead.
+/// - `RUSTDESK_BAKE_UNATTENDED_HOST` — `Y` (or `true`) for a one-file
+///   unattended host: bakes in `verification-method =
+///   'use-permanent-password'`, `approve-mode = 'password'`,
+///   `allow-hide-cm = 'Y'`, `hide-tray = 'Y'`, and `direct-server = 'Y'`
+///   together, so the only setup left on the device is setting the
+///   permanent password once.
+///
+/// Values go into `OVERWRITE_SETTINGS`, so they win over whatever is stored
+/// in the device's `RustDesk2.toml` and cannot be reverted from the UI.
+/// With none of the variables set this is a no-op and the build keeps the
+/// upstream defaults.
+pub fn apply_baked_custom_server() {
+    let rendezvous = option_env!("RUSTDESK_CUSTOM_RENDEZVOUS_SERVER");
+    let api = option_env!("RUSTDESK_CUSTOM_API_SERVER");
+    let key = option_env!("RUSTDESK_CUSTOM_KEY");
+    let direct_server = option_env!("RUSTDESK_BAKE_DIRECT_SERVER");
+    let unattended_host = option_env!("RUSTDESK_BAKE_UNATTENDED_HOST");
+    let mut settings = config::OVERWRITE_SETTINGS.write().unwrap();
+    apply_baked_custom_server_to(
+        &mut settings,
+        rendezvous,
+        api,
+        key,
+        direct_server,
+        unattended_host,
+    );
+}
+
+fn apply_baked_custom_server_to(
+    settings: &mut HashMap<String, String>,
+    rendezvous: Option<&str>,
+    api: Option<&str>,
+    key: Option<&str>,
+    direct_server: Option<&str>,
+    unattended_host: Option<&str>,
+) {
+    let present = |value: Option<&str>| value.map(str::trim).filter(|v| !v.is_empty());
+    for (option, value) in [
+        (keys::OPTION_CUSTOM_RENDEZVOUS_SERVER, rendezvous),
+        (keys::OPTION_API_SERVER, api),
+        (keys::OPTION_KEY, key),
+    ] {
+        if let Some(value) = present(value) {
+            settings.insert(option.to_owned(), value.to_owned());
+        }
+    }
+    let enabled = |value: Option<&str>| {
+        present(value).is_some_and(|v| v.eq_ignore_ascii_case("Y") || v.eq_ignore_ascii_case("true"))
+    };
+    if enabled(direct_server) {
+        settings.insert(keys::OPTION_DIRECT_SERVER.to_owned(), "Y".to_owned());
+        log::info!("Direct IP access baked in (direct-server = Y)");
+    }
+    if enabled(unattended_host) {
+        for (option, value) in [
+            (keys::OPTION_VERIFICATION_METHOD, "use-permanent-password"),
+            (keys::OPTION_APPROVE_MODE, "password"),
+            ("allow-hide-cm", "Y"),
+            (keys::OPTION_HIDE_TRAY, "Y"),
+            (keys::OPTION_DIRECT_SERVER, "Y"),
+        ] {
+            settings.insert(option.to_owned(), value.to_owned());
+        }
+        log::info!(
+            "Unattended host defaults baked in (password approval, hidden window/tray, direct IP)"
+        );
+    }
+    if let Some(host) = present(rendezvous) {
+        log::info!("Using baked-in custom rendezvous server: {host}");
+        if present(key).is_none() {
+            log::warn!(
+                "Baked-in rendezvous server without RUSTDESK_CUSTOM_KEY; \
+                 the client will fall back to the public server key and \
+                 self-hosted connections may fail to verify"
+            );
+        }
+    }
+}
+
 fn read_custom_client_advanced_settings(
     settings: serde_json::Value,
     map_display_settings: &HashMap<String, &&str>,
@@ -3281,6 +3378,58 @@ mod tests {
         assert!(!is_public("hello-rustdesk.com"));
         assert!(!is_public("api.rustdesk.com.evil.test"));
         assert!(!is_public("https://rustdesk.com@evil.test"));
+    }
+
+    #[test]
+    fn test_apply_baked_custom_server_to() {
+        let mut settings = HashMap::new();
+        apply_baked_custom_server_to(&mut settings, None, None, None, None, None);
+        assert!(settings.is_empty());
+
+        apply_baked_custom_server_to(
+            &mut settings,
+            Some(" hbbs.example.com:21116 "),
+            Some("http://hbbs.example.com:21114"),
+            Some(""),
+            Some("true"),
+            None,
+        );
+        assert_eq!(
+            settings.get(keys::OPTION_CUSTOM_RENDEZVOUS_SERVER),
+            Some(&"hbbs.example.com:21116".to_owned())
+        );
+        assert_eq!(
+            settings.get(keys::OPTION_API_SERVER),
+            Some(&"http://hbbs.example.com:21114".to_owned())
+        );
+        assert!(!settings.contains_key(keys::OPTION_KEY));
+        assert_eq!(
+            settings.get(keys::OPTION_DIRECT_SERVER),
+            Some(&"Y".to_owned())
+        );
+
+        let mut unattended = HashMap::new();
+        apply_baked_custom_server_to(&mut unattended, None, None, None, None, Some("Y"));
+        assert_eq!(
+            unattended.get(keys::OPTION_VERIFICATION_METHOD),
+            Some(&"use-permanent-password".to_owned())
+        );
+        assert_eq!(
+            unattended.get(keys::OPTION_APPROVE_MODE),
+            Some(&"password".to_owned())
+        );
+        assert_eq!(
+            unattended.get("allow-hide-cm"),
+            Some(&"Y".to_owned())
+        );
+        assert_eq!(
+            unattended.get(keys::OPTION_HIDE_TRAY),
+            Some(&"Y".to_owned())
+        );
+        assert_eq!(
+            unattended.get(keys::OPTION_DIRECT_SERVER),
+            Some(&"Y".to_owned())
+        );
     }
 
     #[test]

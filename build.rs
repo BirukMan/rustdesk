@@ -107,4 +107,11 @@ fn main() {
         build_android_ifaddrs();
     }
     println!("cargo:rerun-if-changed=build.rs");
+    // `option_env!` in src/common.rs bakes a self-hosted server into the
+    // binary; without this Cargo would not rebuild when only these change.
+    println!("cargo:rerun-if-env-changed=RUSTDESK_CUSTOM_RENDEZVOUS_SERVER");
+    println!("cargo:rerun-if-env-changed=RUSTDESK_CUSTOM_API_SERVER");
+    println!("cargo:rerun-if-env-changed=RUSTDESK_CUSTOM_KEY");
+    println!("cargo:rerun-if-env-changed=RUSTDESK_BAKE_DIRECT_SERVER");
+    println!("cargo:rerun-if-env-changed=RUSTDESK_BAKE_UNATTENDED_HOST");
 }

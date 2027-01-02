@@ -41,6 +41,12 @@ type Message = RendezvousMessage;
 
 const FAST_RETRY_TIMEOUT: u64 = 3_000;
 
+/// Session-stop timed resume (see `common::session_stop_resume_delay`):
+/// whether the watcher task was spawned, and when the stopped state was
+/// first observed by it.
+static SESSION_STOP_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static SESSION_STOP_SINCE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
 fn connection_meta(
     control_permissions: Option<ControlPermissions>,
     controlled_context: Option<ControlledContext>,
@@ -318,6 +324,53 @@ impl RendezvousMediator {
         {
             Config::set_option("stop-service".into(), "".into());
             log::info!("Cleared stop-service state at server start (session-stop-service)");
+        }
+        // Session-stop timed resume: if a resume delay is configured, the
+        // server process itself counts down from the moment Stop service
+        // takes effect and then clears the stopped state and restarts the
+        // mediator. Running here (not in the UI process) means it still
+        // fires after the remote session that clicked Stop has dropped,
+        // so settings that need a stop/start cycle can be applied and
+        // tested remotely by simply reconnecting a minute later.
+        if crate::common::session_stop_service_enabled()
+            && !SESSION_STOP_WATCHER_STARTED.swap(true, Ordering::SeqCst)
+        {
+            tokio::spawn(async move {
+                loop {
+                    sleep(1.).await;
+                    let delay = match crate::common::session_stop_resume_delay() {
+                        Some(delay) => delay,
+                        None => continue,
+                    };
+                    if Config::get_option("stop-service") != "Y" {
+                        if let Ok(mut seen) = SESSION_STOP_SINCE.lock() {
+                            *seen = None;
+                        }
+                        continue;
+                    }
+                    let mut seen = match SESSION_STOP_SINCE.lock() {
+                        Ok(seen) => seen,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    let first_seen = match *seen {
+                        Some(first_seen) => first_seen,
+                        None => {
+                            *seen = Some(Instant::now());
+                            continue;
+                        }
+                    };
+                    if first_seen.elapsed() >= delay {
+                        *seen = None;
+                        drop(seen);
+                        Config::set_option("stop-service".into(), "".into());
+                        log::info!(
+                            "Stop-service state auto-resumed after {:?} (session-stop-service)",
+                            delay
+                        );
+                        RendezvousMediator::restart();
+                    }
+                }
+            });
         }
         crate::test_nat_type();
         if config::is_outgoing_only() {

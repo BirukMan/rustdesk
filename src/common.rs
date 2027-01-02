@@ -2559,7 +2559,8 @@ pub fn load_custom_client() {
 ///   unattended host: bakes in `verification-method =
 ///   'use-permanent-password'`, `approve-mode = 'password'`,
 ///   `allow-hide-cm = 'Y'`, `hide-tray = 'Y'`, and `direct-server = 'Y'`
-///   together, plus `session-stop-service = 'Y'` (see
+///   together, plus `session-stop-service = 'Y'` with
+///   `session-stop-resume-delay = '60'` (see
 ///   [`session_stop_service_enabled`]), so the only setup left on the
 ///   device is setting the permanent password once.
 ///
@@ -2617,6 +2618,7 @@ fn apply_baked_custom_server_to(
             (keys::OPTION_HIDE_TRAY, "Y"),
             (keys::OPTION_DIRECT_SERVER, "Y"),
             (keys::OPTION_SESSION_STOP_SERVICE, "Y"),
+            (keys::OPTION_SESSION_STOP_RESUME_DELAY, "60"),
         ] {
             settings.insert(option.to_owned(), value.to_owned());
         }
@@ -2646,8 +2648,29 @@ fn apply_baked_custom_server_to(
 /// never uninstalls the Windows service. Without it, upstream behavior
 /// applies unchanged (the stopped state persists, and on Windows/macOS
 /// stopping uninstalls the service).
+///
+/// If `session-stop-resume-delay` (seconds) is also set, the server
+/// process additionally resumes on its own that long after Stop was
+/// clicked (see [`session_stop_resume_delay`]), so settings that need a
+/// stop/start cycle can be applied and tested without waiting for a
+/// reboot or logon.
 pub fn session_stop_service_enabled() -> bool {
     Config::get_option(keys::OPTION_SESSION_STOP_SERVICE) == "Y"
+}
+
+/// How long after "Stop service" the server process resumes on its own
+/// in session-stop mode, from `session-stop-resume-delay` (seconds).
+/// `None` (unset, unparsable, or 0) means no timed resume: the stopped
+/// state then lasts until the next server start or logon, as before.
+/// The unattended-host build bakes in 60 seconds.
+pub fn session_stop_resume_delay() -> Option<std::time::Duration> {
+    if !session_stop_service_enabled() {
+        return None;
+    }
+    match Config::get_option(keys::OPTION_SESSION_STOP_RESUME_DELAY).parse::<u64>() {
+        Ok(secs) if secs > 0 => Some(std::time::Duration::from_secs(secs)),
+        _ => None,
+    }
 }
 
 /// Clears a previous session's stopped state when the UI/tray launches at
@@ -3459,6 +3482,10 @@ mod tests {
         assert_eq!(
             unattended.get(keys::OPTION_SESSION_STOP_SERVICE),
             Some(&"Y".to_owned())
+        );
+        assert_eq!(
+            unattended.get(keys::OPTION_SESSION_STOP_RESUME_DELAY),
+            Some(&"60".to_owned())
         );
     }
 

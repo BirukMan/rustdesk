@@ -1,5 +1,0 @@
-{
-  "name": "RustDesk",
-  "description": "Web client and configuration console for the RustDesk remote desktop fork with hide_cm and hide-tray host options.",
-  "requestFramePermissions": []
-}

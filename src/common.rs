@@ -2593,7 +2593,9 @@ fn apply_baked_custom_server_to(
     direct_server: Option<&str>,
     unattended_host: Option<&str>,
 ) {
-    let present = |value: Option<&str>| value.map(str::trim).filter(|v| !v.is_empty());
+    fn present<'a>(value: Option<&'a str>) -> Option<&'a str> {
+        value.map(str::trim).filter(|v| !v.is_empty())
+    }
     for (option, value) in [
         (keys::OPTION_CUSTOM_RENDEZVOUS_SERVER, rendezvous),
         (keys::OPTION_API_SERVER, api),

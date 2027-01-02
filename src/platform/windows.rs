@@ -694,6 +694,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
 
     // Tell the system that the service is running now
     status_handle.set_service_status(next_status)?;
+    ensure_service_recovery_and_logon_task();
 
     let mut session_id = unsafe { get_current_session(share_rdp()) };
     log::info!("session id {}", session_id);
@@ -1943,6 +1944,7 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String>
     if exist \"{start_menu}\" rd /s /q \"{start_menu}\"
     if exist \"%PUBLIC%\\Desktop\\{app_name}.lnk\" del /f /q \"%PUBLIC%\\Desktop\\{app_name}.lnk\"
     if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
+    schtasks /Delete /F /TN \"{app_name} Service Ensure\" >nul 2>&1
     ",
         before_uninstall=get_before_uninstall(kill_self)?,
         uninstall_amyuni_idd=get_uninstall_amyuni_idd(),
@@ -3391,10 +3393,129 @@ pub fn try_lock_tray_single_instance() -> bool {
     }
 }
 
+fn escape_powershell_single_quoted(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+fn service_ensure_task_name(app_name: &str) -> String {
+    format!("{app_name} Service Ensure")
+}
+
+fn get_service_recovery_commands() -> String {
+    if config::is_outgoing_only() {
+        return String::new();
+    }
+    let app_name = crate::get_app_name();
+    let task_name = service_ensure_task_name(&app_name);
+    let task_action = if app_name.contains(' ') {
+        format!("sc.exe start \\\"{app_name}\\\"")
+    } else {
+        format!("sc.exe start {app_name}")
+    };
+    format!(
+        "\r\n\
+sc failure {app_name} reset= 86400 actions= restart/5000/restart/5000/restart/5000\r\n\
+sc failureflag {app_name} 1\r\n\
+schtasks /Create /F /TN \"{task_name}\" /SC ONLOGON /RU SYSTEM /RL HIGHEST /TR \"{task_action}\"\r\n"
+    )
+}
+
+fn get_delayed_service_restart_command() -> String {
+    if config::is_outgoing_only() {
+        return String::new();
+    }
+    let app_name = escape_powershell_single_quoted(&crate::get_app_name()).replace('%', "%%");
+    format!(
+        "powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList '-NoProfile','-NonInteractive','-WindowStyle','Hidden','-Command','Start-Sleep -Seconds 60; Start-Service -Name ''{app_name}'' -ErrorAction SilentlyContinue'\""
+    )
+}
+
+fn run_delayed_tray_restart() {
+    if Config::get_option("hide-tray") == "Y" {
+        return;
+    }
+    let (_, _, _, exe) = get_install_info();
+    let ps_exe = escape_powershell_single_quoted(&exe);
+    let script = format!(
+        "Start-Sleep -Seconds 60; Start-Process -FilePath '{ps_exe}' -ArgumentList '--tray'"
+    );
+    allow_err!(std::process::Command::new("powershell")
+        .args(&[
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+        .spawn());
+}
+
+fn run_after_stop_for_restart(silent: bool) {
+    let (_, _, _, exe) = get_install_info();
+    if !silent {
+        log::debug!("Spawn new window");
+        allow_err!(std::process::Command::new("cmd")
+            .args(&["/c", "timeout", "/t", "2", "&", &format!("{exe}")])
+            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+            .spawn());
+    }
+    run_delayed_tray_restart();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+}
+
+fn ensure_service_recovery_and_logon_task() {
+    if config::is_outgoing_only() {
+        return;
+    }
+    std::thread::spawn(|| {
+        let app_name = crate::get_app_name();
+        let task_name = service_ensure_task_name(&app_name);
+        let task_action = if app_name.contains(' ') {
+            format!("sc.exe start \"{app_name}\"")
+        } else {
+            format!("sc.exe start {app_name}")
+        };
+        allow_err!(std::process::Command::new("sc")
+            .args(&[
+                "failure",
+                &app_name,
+                "reset=",
+                "86400",
+                "actions=",
+                "restart/5000/restart/5000/restart/5000",
+            ])
+            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+            .status());
+        allow_err!(std::process::Command::new("sc")
+            .args(&["failureflag", &app_name, "1"])
+            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+            .status());
+        allow_err!(std::process::Command::new("schtasks")
+            .args(&[
+                "/Create",
+                "/F",
+                "/TN",
+                &task_name,
+                "/SC",
+                "ONLOGON",
+                "/RU",
+                "SYSTEM",
+                "/RL",
+                "HIGHEST",
+                "/TR",
+                &task_action,
+            ])
+            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+            .status());
+    });
+}
+
 /// Returns `true` on failure or cancellation so the caller keeps running.
-/// Successful removal exits this process instead of returning.
+/// Successful stop schedules a delayed restart using the same elevation and exits.
 pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
-    log::info!("Uninstalling service...");
+    log::info!("Stopping service with delayed restart...");
     if is_self_service_running() {
         // UI/tray/CLI callers are synchronous. Refresh the file before killing its source.
         let result = tokio::runtime::Builder::new_current_thread()
@@ -3406,40 +3527,37 @@ pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
             });
         if let Err(error) = result {
             log::warn!(
-                "Failed to synchronize configuration before service removal; revoking local trusted devices before continuing: {error:#}"
+                "Failed to synchronize configuration before service stop; revoking local trusted devices before continuing: {error:#}"
             );
             if let Err(error) = crate::trusted_devices::clear() {
-                log::warn!("Failed to revoke local trust; continuing removal: {error:#}");
+                log::warn!("Failed to revoke local trust; continuing stop: {error:#}");
             }
         }
     }
     let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
-    let (_, _, _, exe) = get_install_info();
-    let remove_service = match service_control_command("remove", &exe, false) {
-        Ok(commands) => commands,
-        Err(err) => {
-            log::error!("Failed to prepare service removal: {err}");
-            return true;
-        }
-    };
-    Config::set_option("stop-service".into(), "Y".into());
+    let app_name = crate::get_app_name();
+    let ps_app_name = escape_powershell_single_quoted(&app_name).replace('%', "%%");
+    let previous_stop_service = Config::get_option("stop-service");
+    Config::set_option("stop-service".into(), "".into());
+    let recovery_commands = get_service_recovery_commands();
+    let delayed_restart = get_delayed_service_restart_command();
     let cmds = format!(
         "
     chcp 65001
-    {remove_service}
-    if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
-    taskkill /F /IM {broker_exe}
-    taskkill /F /IM {app_name}.exe{filter}
+    powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Stop-Service -Name '{ps_app_name}' -Force -ErrorAction SilentlyContinue\"
+    taskkill /F /IM {broker_exe} >nul 2>&1
+    taskkill /F /IM {app_name}.exe{filter} >nul 2>&1
+    {recovery_commands}
+    {delayed_restart}
     ",
-        app_name = crate::get_app_name(),
         broker_exe = WIN_TOPMOST_INJECTED_PROCESS_EXE,
     );
     if let Err(err) = run_cmds(cmds, false, "uninstall") {
-        Config::set_option("stop-service".into(), "".into());
+        Config::set_option("stop-service".into(), previous_stop_service);
         log::debug!("{err}");
         return true;
     }
-    run_after_run_cmds(!show_new_window);
+    run_after_stop_for_restart(!show_new_window);
     std::process::exit(0);
 }
 
@@ -3469,9 +3587,11 @@ taskkill /F /IM {app_name}.exe{filter}
 copy /Y \"%RUSTDESK_OUTPUT_DIR%\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\\"
 {import_config}
 {create_service}
+{recovery_commands}
     ",
         import_config = get_import_config(exe),
         create_service = service_control_command("create-service-with-rollback", exe, false)?,
+        recovery_commands = get_service_recovery_commands(),
     );
     Ok(InstallCommands {
         script,
@@ -4040,13 +4160,14 @@ fn native_after_install_commands(
     if service.is_empty() {
         return Ok(commands);
     }
+    let recovery_commands = get_service_recovery_commands();
     let native_service = service_control_command("create-service", exe, installed_now)?;
     if native_service == service {
-        return Ok(commands);
+        return Ok(format!("{commands}\r\n{recovery_commands}"));
     }
     // Complete independent setup before service-start errors can exit the BAT.
     Ok(format!(
-        "{}\r\n{native_service}",
+        "{}\r\n{native_service}\r\n{recovery_commands}",
         commands.replacen(&service, "", 1)
     ))
 }

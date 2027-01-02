@@ -2559,8 +2559,9 @@ pub fn load_custom_client() {
 ///   unattended host: bakes in `verification-method =
 ///   'use-permanent-password'`, `approve-mode = 'password'`,
 ///   `allow-hide-cm = 'Y'`, `hide-tray = 'Y'`, and `direct-server = 'Y'`
-///   together, so the only setup left on the device is setting the
-///   permanent password once.
+///   together, plus `session-stop-service = 'Y'` (see
+///   [`session_stop_service_enabled`]), so the only setup left on the
+///   device is setting the permanent password once.
 ///
 /// Values go into `OVERWRITE_SETTINGS`, so they win over whatever is stored
 /// in the device's `RustDesk2.toml` and cannot be reverted from the UI.
@@ -2615,6 +2616,7 @@ fn apply_baked_custom_server_to(
             ("allow-hide-cm", "Y"),
             (keys::OPTION_HIDE_TRAY, "Y"),
             (keys::OPTION_DIRECT_SERVER, "Y"),
+            (keys::OPTION_SESSION_STOP_SERVICE, "Y"),
         ] {
             settings.insert(option.to_owned(), value.to_owned());
         }
@@ -2631,6 +2633,30 @@ fn apply_baked_custom_server_to(
                  self-hosted connections may fail to verify"
             );
         }
+    }
+}
+
+/// Whether "Stop service" is session-only instead of persistent.
+///
+/// With this enabled (baked in by the unattended-host build, or set as
+/// `session-stop-service = 'Y'`), stopping the service only blocks
+/// connections until the next boot or logon: the stopped state is
+/// cleared when the server process starts (`RendezvousMediator::start_all`)
+/// and when the UI/tray launches at logon (see `core_main`), and stopping
+/// never uninstalls the Windows service. Without it, upstream behavior
+/// applies unchanged (the stopped state persists, and on Windows/macOS
+/// stopping uninstalls the service).
+pub fn session_stop_service_enabled() -> bool {
+    Config::get_option(keys::OPTION_SESSION_STOP_SERVICE) == "Y"
+}
+
+/// Clears a previous session's stopped state when the UI/tray launches at
+/// logon (session-stop-service mode only; a no-op otherwise). The cleared
+/// option reaches the server process over IPC, which restarts its
+/// mediator and resumes ID registration and the Direct IP listener.
+pub fn clear_session_stop_service() {
+    if session_stop_service_enabled() && Config::get_option("stop-service") == "Y" {
+        crate::ui_interface::set_option("stop-service".into(), "".into());
     }
 }
 
@@ -3428,6 +3454,10 @@ mod tests {
         );
         assert_eq!(
             unattended.get(keys::OPTION_DIRECT_SERVER),
+            Some(&"Y".to_owned())
+        );
+        assert_eq!(
+            unattended.get(keys::OPTION_SESSION_STOP_SERVICE),
             Some(&"Y".to_owned())
         );
     }

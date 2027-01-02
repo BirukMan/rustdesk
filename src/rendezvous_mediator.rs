@@ -313,6 +313,12 @@ impl RendezvousMediator {
     }
 
     pub async fn start_all() {
+        if crate::common::session_stop_service_enabled()
+            && Config::get_option("stop-service") == "Y"
+        {
+            Config::set_option("stop-service".into(), "".into());
+            log::info!("Cleared stop-service state at server start (session-stop-service)");
+        }
         crate::test_nat_type();
         if config::is_outgoing_only() {
             loop {

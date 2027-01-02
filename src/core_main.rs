@@ -108,6 +108,11 @@ pub fn core_main() -> Option<CoreMainAction> {
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
+        // Session-only stop (unattended build): launching the UI at logon
+        // clears a previous session's stopped state so the service resumes
+        // allowing connections; the mediator restarts itself when the
+        // cleared state reaches the server process via IPC.
+        crate::common::clear_session_stop_service();
         #[cfg(target_os = "linux")]
         let should_check_start_tray = crate::check_process("--server", false);
         // We can use `crate::check_process("--server", false)` on Windows.
@@ -378,6 +383,11 @@ pub fn core_main() -> Option<CoreMainAction> {
                 return None;
             }
         } else if args[0] == "--tray" {
+            // The service spawns the tray process into each new logon
+            // session, so this is the sign-out/sign-in recovery point for
+            // session-only stop (no-op unless that mode is enabled; the
+            // tray itself stays hidden in the unattended build).
+            crate::common::clear_session_stop_service();
             if !crate::check_process("--tray", true) {
                 crate::tray::start_tray();
             }

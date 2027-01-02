@@ -470,6 +470,31 @@ pub fn set_option(key: String, value: String) {
         return;
     }
     if &key == "stop-service" {
+        // Session-only stop (unattended build): persist the stopped state
+        // in the options but never uninstall the service. The state is
+        // cleared when the server process next starts or at next logon,
+        // so connections resume on their own after reboot/logon.
+        if crate::common::session_stop_service_enabled() {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            {
+                let _nat = crate::CheckTestNatType::new();
+                Config::set_option(key.clone(), value.clone());
+                let mut options = OPTIONS.lock().unwrap();
+                if value.is_empty() {
+                    options.remove(&key);
+                } else {
+                    options.insert(key.clone(), value.clone());
+                }
+                drop(options);
+                Config::set_options_preserving_keys(
+                    OPTIONS.lock().unwrap().clone(),
+                    keys::IPC_PRESERVED_KEYS,
+                );
+                ipc::set_options(OPTIONS.lock().unwrap().clone()).ok();
+                crate::RendezvousMediator::restart();
+            }
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             let is_stop = value == "Y";
